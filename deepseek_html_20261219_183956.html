@@ -1,0 +1,416 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>Кубик → Пермь</title>
+<style>
+  html, body { margin:0; padding:0; overflow:hidden; background:#0d1b2a; height:100%; }
+  canvas { display:block; }
+  #message {
+    position:fixed; top:50%; left:50%;
+    transform:translate(-50%,-50%);
+    color:#fff;
+    font-size:56px;
+    font-family:Arial, sans-serif;
+    font-weight:bold;
+    text-shadow:0 0 20px #ffd700, 0 0 40px #ff8c00, 0 4px 8px #000;
+    opacity:0;
+    transition:opacity 1s;
+    pointer-events:none;
+    white-space:nowrap;
+    text-align:center;
+    z-index:10;
+  }
+  #status {
+    position:fixed; top:20px; left:20px;
+    color:#9fd; font-family:Arial, sans-serif;
+    font-size:14px; padding:8px 14px;
+    background:rgba(0,0,0,0.5); border-radius:8px;
+    z-index:20;
+  }
+  #status.error { color:#f99; background:rgba(60,0,0,0.7); }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="message">ШЭДЭВР едет сюда</div>
+<div id="status">Загрузка карты…</div>
+
+<script src="https://cdn.jsdelivr.net/npm/d3@7/dist/d3.min.js"></script>
+<script>
+const canvas = document.getElementById('canvas');
+const ctx = canvas.getContext('2d');
+const msg = document.getElementById('message');
+const statusEl = document.getElementById('status');
+
+let W = 0, H = 0;
+function resize() {
+  W = canvas.width = window.innerWidth;
+  H = canvas.height = window.innerHeight;
+}
+window.addEventListener('resize', resize);
+resize();
+
+// Маршрут кубика
+const CITIES = [
+  { name: 'Москва', coords: [37.62, 55.75] },
+  { name: 'Италия', coords: [12.50, 41.90] },
+  { name: 'Индия',  coords: [77.21, 28.61] },
+  { name: 'ОАЭ',    coords: [55.27, 25.20] },
+  { name: 'Египет', coords: [31.24, 30.04] },
+  { name: 'Сочи',   coords: [39.72, 43.60] },
+  { name: 'Грузия', coords: [44.79, 41.72] },
+  { name: 'Пермь',  coords: [56.25, 58.01] }
+];
+
+let worldData = null;
+let projection = null;
+let cityPixels = [];
+let mapCache = null;
+
+const URLS = [
+  'https://cdn.jsdelivr.net/gh/johan/world.geo.json@master/countries.geo.json',
+  'https://raw.githubusercontent.com/johan/world.geo.json/master/countries.geo.json'
+];
+
+async function tryLoad(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  return await r.json();
+}
+
+async function loadWorld() {
+  for (const url of URLS) {
+    try {
+      statusEl.textContent = 'Загрузка карты…';
+      return await tryLoad(url);
+    } catch (e) {
+      console.warn('Не удалось:', url, e);
+    }
+  }
+  throw new Error('Все источники недоступны');
+}
+
+loadWorld().then(data => {
+  worldData = data;
+  statusEl.textContent = 'Карта загружена: ' + data.features.length + ' стран';
+  setTimeout(() => statusEl.style.display = 'none', 2500);
+  initMap();
+  buildMapCache();
+  initAnimation();
+  requestAnimationFrame(animate);
+}).catch(err => {
+  console.error(err);
+  statusEl.className = 'error';
+  statusEl.textContent = 'Ошибка: ' + err.message + '. Попробуйте локальный сервер (python3 -m http.server).';
+});
+
+function initMap() {
+  const scale = Math.min(W / (2 * Math.PI), H / Math.PI) * 0.95;
+  projection = d3.geoEquirectangular()
+    .scale(scale)
+    .translate([W / 2, H / 2]);
+  cityPixels = CITIES.map(c => projection(c.coords));
+}
+
+function buildMapCache() {
+  const oc = document.createElement('canvas');
+  oc.width = W;
+  oc.height = H;
+  const c = oc.getContext('2d');
+  c.fillStyle = '#0d1b2a';
+  c.fillRect(0, 0, W, H);
+  if (!worldData || !projection) { mapCache = oc; return; }
+  const path = d3.geoPath(projection, c);
+  c.beginPath();
+  path({ type: 'Sphere' });
+  c.fillStyle = '#102a43';
+  c.fill();
+  c.strokeStyle = '#2a4a5a';
+  c.lineWidth = 1;
+  c.stroke();
+  c.beginPath();
+  path(worldData);
+  c.fillStyle = '#4aa96c';
+  c.fill();
+  c.beginPath();
+  path(worldData);
+  c.strokeStyle = '#d8f0d8';
+  c.lineWidth = 0.6;
+  c.stroke();
+  mapCache = oc;
+}
+
+function drawMap() {
+  if (mapCache) ctx.drawImage(mapCache, 0, 0);
+  else { ctx.fillStyle = '#0d1b2a'; ctx.fillRect(0, 0, W, H); }
+}
+
+// === Состояние анимации ===
+let state = 'running';
+let legIndex = 0;
+let legPhase = 'flight';
+let legStart = null;
+let cubePos = [0, 0];
+let planePos = [0, 0];
+let planeStartPos = [0, 0];
+let planeTargetPos = [0, 0];
+let planeAngle = 0;
+let prevCubePos = null;
+let trail = [];
+let cubeAngle = 0;
+
+const FLIGHT_MS = 1500;
+const PAUSE_MS = 500;
+const PLANE_LAG = 0.10;
+
+function initAnimation() {
+  cubePos = cityPixels[0].slice();
+  planePos = cityPixels[0].slice();
+  planeStartPos = cityPixels[0].slice();
+  planeTargetPos = cityPixels[0].slice();
+  planeAngle = 0;
+  state = 'running';
+  legIndex = 0;
+  legPhase = 'flight';
+  legStart = null;
+  prevCubePos = null;
+  trail = [];
+  cubeAngle = 0;
+}
+
+function arcPos(p1, p2, t) {
+  const dx = p2[0] - p1[0];
+  const dy = p2[1] - p1[1];
+  const dist = Math.hypot(dx, dy);
+  const arc = Math.min(dist * 0.35, 180);
+  return [p1[0] + dx * t, p1[1] + dy * t - Math.sin(t * Math.PI) * arc];
+}
+
+function animate(ts) {
+  if (!worldData || !projection || cityPixels.length === 0) {
+    requestAnimationFrame(animate);
+    return;
+  }
+  if (legStart === null) legStart = ts;
+  const elapsed = ts - legStart;
+
+  if (state === 'running') {
+    const p1 = cityPixels[legIndex];
+    const p2 = cityPixels[legIndex + 1];
+
+    if (legPhase === 'flight') {
+      const t = Math.min(elapsed / FLIGHT_MS, 1);
+      cubePos = arcPos(p1, p2, t);
+      planePos = arcPos(p1, p2, Math.max(0, t - PLANE_LAG));
+
+      if (prevCubePos) {
+        const dx = cubePos[0] - prevCubePos[0];
+        const dy = cubePos[1] - prevCubePos[1];
+        if (Math.hypot(dx, dy) > 0.3) planeAngle = Math.atan2(dy, dx);
+      }
+      prevCubePos = cubePos.slice();
+
+      cubeAngle += 0.25;
+      trail.push({ x: cubePos[0], y: cubePos[1], t: ts });
+      trail = trail.filter(p => ts - p.t < 700);
+
+      if (t >= 1) {
+        legPhase = 'pause';
+        legStart = ts;
+        cubePos = p2.slice();
+        planeStartPos = planePos.slice();
+        planeTargetPos = p2.slice();
+        prevCubePos = null;
+      }
+    } else {
+      // Пауза — самолёт догоняет кубик
+      const ct = Math.min(elapsed / 300, 1);
+      const ease = 1 - Math.pow(1 - ct, 2);
+      planePos[0] = planeStartPos[0] + (planeTargetPos[0] - planeStartPos[0]) * ease;
+      planePos[1] = planeStartPos[1] + (planeTargetPos[1] - planeStartPos[1]) * ease;
+
+      if (elapsed >= PAUSE_MS) {
+        legIndex++;
+        if (legIndex >= CITIES.length - 1) {
+          state = 'done';
+          planePos = cityPixels[CITIES.length - 1].slice();
+          planeAngle = -Math.PI / 4;
+          msg.style.opacity = 1;
+        } else {
+          legPhase = 'flight';
+          legStart = ts;
+        }
+      }
+    }
+  }
+
+  drawMap();
+  drawCities();
+  drawCurrentArc();
+  drawTrail(ts);
+  drawPlane(planePos[0], planePos[1], planeAngle, 14);
+  drawCube(cubePos[0], cubePos[1], 34, cubeAngle);
+
+  requestAnimationFrame(animate);
+}
+
+function drawCities() {
+  for (let i = 0; i < cityPixels.length; i++) {
+    const [x, y] = cityPixels[i];
+    const isPerm = i === CITIES.length - 1;
+    const isMoscow = i === 0;
+    const isEndpoint = isPerm || isMoscow;
+
+    if (isEndpoint) {
+      ctx.beginPath();
+      ctx.strokeStyle = isPerm ? 'rgba(255,50,50,0.5)' : 'rgba(255,220,0,0.5)';
+      ctx.lineWidth = 2;
+      ctx.arc(x, y, 10, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.beginPath();
+    ctx.fillStyle = isPerm ? '#ff3333' : (isMoscow ? '#ffdd00' : '#ffffff');
+    ctx.arc(x, y, isEndpoint ? 5 : 4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.font = 'bold 13px Arial';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.strokeStyle = '#000';
+    ctx.lineWidth = 3;
+    ctx.strokeText(CITIES[i].name, x + 10, y - 8);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(CITIES[i].name, x + 10, y - 8);
+  }
+}
+
+function drawCurrentArc() {
+  if (state !== 'running' || legPhase !== 'flight') return;
+  const p1 = cityPixels[legIndex];
+  const p2 = cityPixels[legIndex + 1];
+  ctx.save();
+  ctx.setLineDash([6, 6]);
+  ctx.strokeStyle = 'rgba(255, 230, 100, 0.5)';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let i = 0; i <= 40; i++) {
+    const [x, y] = arcPos(p1, p2, i / 40);
+    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+  }
+  ctx.stroke();
+  ctx.restore();
+}
+
+function drawTrail(ts) {
+  for (const p of trail) {
+    const age = (ts - p.t) / 700;
+    if (age < 0 || age > 1) continue;
+    const alpha = 1 - age;
+    ctx.beginPath();
+    ctx.fillStyle = `rgba(255, 220, 100, ${alpha * 0.6})`;
+    ctx.arc(p.x, p.y, 2 + alpha * 4, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function drawCube(x, y, size, rot) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.shadowColor = 'rgba(0,0,0,0.7)';
+  ctx.shadowBlur = 18;
+  ctx.shadowOffsetY = 5;
+  ctx.fillStyle = '#fff';
+  ctx.strokeStyle = '#222';
+  ctx.lineWidth = 2.5;
+  ctx.fillRect(-size / 2, -size / 2, size, size);
+  ctx.strokeRect(-size / 2, -size / 2, size, size);
+  ctx.shadowColor = 'transparent';
+  ctx.fillStyle = '#111';
+  const dotR = size * 0.09;
+  const pts = [
+    [-size * 0.25, -size * 0.25], [size * 0.25, -size * 0.25],
+    [-size * 0.25, 0], [size * 0.25, 0],
+    [-size * 0.25, size * 0.25], [size * 0.25, size * 0.25]
+  ];
+  for (const p of pts) {
+    ctx.beginPath();
+    ctx.arc(p[0], p[1], dotR, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawPlane(x, y, rot, size) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(rot);
+  ctx.shadowColor = 'rgba(0,0,0,0.5)';
+  ctx.shadowBlur = 10;
+  ctx.shadowOffsetY = 3;
+  ctx.fillStyle = '#e8e8e8';
+  ctx.strokeStyle = '#333';
+  ctx.lineWidth = 1.5;
+  // Фюзеляж
+  ctx.beginPath();
+  ctx.moveTo(size, 0);
+  ctx.lineTo(size * 0.3, -size * 0.15);
+  ctx.lineTo(-size * 0.6, -size * 0.15);
+  ctx.lineTo(-size * 0.75, -size * 0.05);
+  ctx.lineTo(-size * 0.75, size * 0.05);
+  ctx.lineTo(-size * 0.6, size * 0.15);
+  ctx.lineTo(size * 0.3, size * 0.15);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  // Верхнее крыло
+  ctx.beginPath();
+  ctx.moveTo(size * 0.2, -size * 0.15);
+  ctx.lineTo(-size * 0.2, -size * 0.85);
+  ctx.lineTo(size * 0.05, -size * 0.85);
+  ctx.lineTo(size * 0.4, -size * 0.15);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  // Нижнее крыло
+  ctx.beginPath();
+  ctx.moveTo(size * 0.2, size * 0.15);
+  ctx.lineTo(-size * 0.2, size * 0.85);
+  ctx.lineTo(size * 0.05, size * 0.85);
+  ctx.lineTo(size * 0.4, size * 0.15);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  // Хвост
+  ctx.beginPath();
+  ctx.moveTo(-size * 0.7, -size * 0.15);
+  ctx.lineTo(-size * 0.85, -size * 0.45);
+  ctx.lineTo(-size * 0.65, -size * 0.45);
+  ctx.lineTo(-size * 0.55, -size * 0.15);
+  ctx.closePath();
+  ctx.fill();
+  ctx.stroke();
+  ctx.restore();
+}
+
+window.addEventListener('resize', () => {
+  resize();
+  if (worldData && projection) {
+    initMap();
+    buildMapCache();
+    if (state === 'running' && legPhase === 'pause') {
+      planeStartPos = cityPixels[legIndex + 1].slice();
+      planeTargetPos = cityPixels[legIndex + 1].slice();
+      planePos = cityPixels[legIndex + 1].slice();
+      cubePos = cityPixels[legIndex + 1].slice();
+    }
+  }
+});
+</script>
+</body>
+</html>
